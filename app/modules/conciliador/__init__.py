@@ -9,6 +9,7 @@ from fastapi import APIRouter, HTTPException, UploadFile, File, Query
 from fastapi.responses import Response
 
 from app.core import app_context
+from app.core.logger import logger
 from app.modules.conciliador.manifest import manifest
 from app.modules.conciliador.constants import (
     empty_categories_posto,
@@ -65,6 +66,7 @@ from app.modules.conciliador.conferencia_adm import (
     registrar as registrar_conferencia_adm,
     resumo_caixa,
 )
+from app.modules.conciliador import conferencia_cache
 from app.modules.conciliador.financeiro import (
     normalizar_despesas,
     pendentes_caixa,
@@ -947,22 +949,35 @@ async def conferencia_adm_executar(data: dict):
             detail="Credenciais Cloudfy nao configuradas. Acesse Configuracoes.",
         )
 
-    loop = aio.get_running_loop()
-    try:
-        resultado = await loop.run_in_executor(
-            None,
-            conferir_extrato_adm_cloudfy,
-            login,
-            senha,
-            data_iso,
-            debug,
-            otimizar,
-        )
-    except (AutomacaoOcupada, AutomacaoIndisponivel) as exc:
-        raise HTTPException(status_code=409, detail=str(exc))
+    extrato_cache, idade_s = conferencia_cache.obter(data_iso)
+    reutilizado = extrato_cache is not None
 
-    if resultado.get("erro"):
-        raise HTTPException(status_code=500, detail=str(resultado["erro"]))
+    if reutilizado:
+        logger.info(
+            "[conferencia-adm] extrato reaproveitado (%.1fs) para %s", idade_s, data_iso
+        )
+        resultado = extrato_cache or {}
+    else:
+        loop = aio.get_running_loop()
+        try:
+            resultado = await loop.run_in_executor(
+                None,
+                conferir_extrato_adm_cloudfy,
+                login,
+                senha,
+                data_iso,
+                debug,
+                otimizar,
+            )
+        except (AutomacaoOcupada, AutomacaoIndisponivel) as exc:
+            raise HTTPException(status_code=409, detail=str(exc))
+
+        if resultado.get("erro"):
+            raise HTTPException(status_code=500, detail=str(resultado["erro"]))
+        conferencia_cache.guardar(data_iso, resultado)
+        idade_s = 0.0
+
+    extras = {"extrato_reutilizado": reutilizado, "extrato_idade_s": idade_s}
 
     if modo == "selecionar":
         return {
@@ -975,15 +990,47 @@ async def conferencia_adm_executar(data: dict):
             "soma_linhas": resultado.get("soma_linhas", 0.0),
             "extrato_inconsistente": resultado.get("extrato_inconsistente", False),
             **resumo_caixa(app_context.database, data_iso),
+            **extras,
         }
 
     avaliado = avaliar_conferencia_adm(
         app_context.database, data_iso, resultado, modo=modo
     )
-    return registrar_conferencia_adm(app_context.database, avaliado)
+    return {**registrar_conferencia_adm(app_context.database, avaliado), **extras}
 
 
 # ─── Gerenciador de Descontos ───────────────────────────────────
+
+def _descontos_config() -> tuple[bool, float]:
+    settings = load_settings(app_context.database)
+    return (
+        bool(settings.get("descontos_apenas_prazo", False)),
+        float(settings.get("descontos_limite_percentual", 10.0)),
+    )
+
+
+@router.get("/descontos/config")
+async def descontos_config_ler():
+    apenas_prazo, limite = _descontos_config()
+    return {"apenas_prazo": apenas_prazo, "limite_percentual": limite}
+
+
+@router.post("/descontos/config")
+async def descontos_config_salvar(data: dict):
+    payload = {
+        chave: (data or {}).get(chave)
+        for chave in ("descontos_apenas_prazo", "descontos_limite_percentual")
+        if chave in (data or {})
+    }
+    if not payload:
+        raise HTTPException(status_code=400, detail="Informe apenas_prazo ou limite_percentual.")
+    try:
+        save_settings(app_context.database, payload)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    apenas_prazo, limite = _descontos_config()
+    return {"apenas_prazo": apenas_prazo, "limite_percentual": limite}
+
 
 @router.post("/descontos/sync")
 async def descontos_sync():
@@ -996,18 +1043,38 @@ async def descontos_sync():
             detail="Credenciais Cloudfy nao configuradas. Acesse Configuracoes.",
         )
 
+    apenas_prazo, limite = _descontos_config()
+
     loop = aio.get_running_loop()
     try:
         result = await loop.run_in_executor(
-            None, baixar_descontos_cloudfy, login, senha, debug, otimizar
+            None,
+            baixar_descontos_cloudfy,
+            login,
+            senha,
+            debug,
+            otimizar,
+            apenas_prazo,
+            limite,
         )
     except AutomacaoOcupada as exc:
         raise HTTPException(status_code=409, detail=str(exc))
+    except Exception as exc:  # noqa: BLE001 - motivo real vai para a tela
+        logger.warning("[descontos] sync falhou: %s", exc)
+        raise HTTPException(
+            status_code=500,
+            detail=f"Falha ao puxar descontos do Cloudfy: {exc}",
+        ) from exc
     if "erro" in result:
         raise HTTPException(status_code=500, detail=result["erro"])
 
     resumo = upsert_descontos(app_context.database, result.get("descontos", []))
-    return {"baixados": result.get("total", 0), **resumo}
+    return {
+        "baixados": result.get("total", 0),
+        "apenas_prazo": apenas_prazo,
+        "limite_percentual": limite,
+        **resumo,
+    }
 
 
 @router.get("/descontos")

@@ -621,17 +621,30 @@ class AutomacaoSession:
 
         return self._submit(lambda: self._executar(otimizar, op), timeout=300)
 
-    def descontos(self, login: str, senha: str, debug: bool = False, otimizar: bool = True) -> dict:
+    def descontos(
+        self,
+        login: str,
+        senha: str,
+        debug: bool = False,
+        otimizar: bool = True,
+        apenas_prazo: bool = False,
+        limite_percentual: float = 10.0,
+    ) -> dict:
         from app.modules.conciliador import automacao as ops
 
         async def op():
             await self._ensure_ready(login, senha, debug)
             descontos = await self._com_retry(
-                ops.baixar_relatorio_descontos, self._page, login, senha
+                ops.baixar_relatorio_descontos,
+                self._page,
+                login,
+                senha,
+                apenas_prazo,
+                limite_percentual,
             )
             return {"descontos": descontos, "total": len(descontos)}
 
-        return self._submit(lambda: self._executar(otimizar, op), timeout=300)
+        return self._submit(lambda: self._executar(otimizar, op), timeout=600)
 
     def fechar_navegador(self) -> dict[str, Any]:
         async def op():

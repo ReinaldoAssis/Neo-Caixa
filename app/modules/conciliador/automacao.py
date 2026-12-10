@@ -15,8 +15,10 @@ import os
 import re
 import tempfile
 import time
+import unicodedata
 from dataclasses import dataclass, field, asdict
-from typing import Any
+from datetime import date
+from typing import Any, Sequence
 
 from app.core.logger import logger
 from app.modules.conciliador.constants import parse_money
@@ -34,7 +36,16 @@ HOME_URL = f"{CLOUDY_BASE}/#/"
 
 RELATORIO_DESCONTO_MENU = "Relatório de desconto"
 RELATORIO_POR_CUPOM = "Relatório por cupom"
+RELATORIO_TELA_TITULO = "Relatório de desconto por motivo"
+RELATORIO_VENDAS_MENU = "Relatório de cupons de vendas"
+TIPO_VENDAS_ANALITICO = "Analítico"
+SKN_TIPO_VENDAS = "Components.ENT_IT_TPREL"
 FORMA_VENDA_A_PRAZO = "venda a prazo"
+
+# Controles da tela de relatorio de desconto (modal uk-modal do Cloudfy).
+SKN_TIPO_RELATORIO = "Components.ENT_IT_TPREL"
+SKN_DATA_INI = "Components.ENT_DT_INI"
+SKN_DATA_FIM = "Components.ENT_DT_FIM"
 
 TIMEOUT_PADRAO_MS = 15000
 TIMEOUT_CURTO_MS = 8000
@@ -83,10 +94,13 @@ class Desconto:
     caixa: str = ""
     cupom: str = ""
     qtde_itens: str = ""
-    valor: float = 0.0
+    valor: float = 0.0          # desconto em R$ (mesma semantica historica)
     cliente: str = ""
     forma_pagamento: str = ""
     percentual: float = 0.0
+    valor_bruto: float = 0.0    # cupom sem desconto
+    valor_cupom: float = 0.0    # cupom liquido (o que o cliente pagou)
+    promocao: str = ""
 
 
 # ─── Helpers ───────────────────────────────────────────────────────
@@ -119,6 +133,40 @@ def _cell_float(value: Any) -> float:
 def _norm(value: Any) -> str:
     """Normaliza texto vindo do Cloudfy/cache para comparação de chaves."""
     return " ".join(str(value or "").split()).strip()
+
+
+def normalizar_opcao(texto: Any) -> str:
+    """Texto de opção em forma comparável: sem acento, minúsculo, espaço único."""
+    base = unicodedata.normalize("NFKD", str(texto or ""))
+    base = "".join(c for c in base if not unicodedata.combining(c))
+    return " ".join(base.lower().split())
+
+
+def chave_opcao(texto: Any) -> str:
+    """Só letras/dígitos: 'Relatório por cupom!' == 'relatorio por cupom'."""
+    return re.sub(r"[^0-9a-z]", "", normalizar_opcao(texto))
+
+
+def escolher_opcao(opcoes: Sequence[str], desejada: str) -> int | None:
+    """Índice da opção equivalente a ``desejada`` (exata, ignorando acento/pontuação).
+
+    Comparação exata de propósito: 'Relatório por cupom e produto' NÃO serve
+    como 'Relatório por cupom'.
+    """
+    alvo = chave_opcao(desejada)
+    if not alvo:
+        return None
+    for indice, opcao in enumerate(opcoes):
+        if chave_opcao(opcao) == alvo:
+            return indice
+    return None
+
+
+def periodo_padrao_br(hoje: date | None = None) -> tuple[str, str]:
+    """Período padrão do Cloudfy: 1º dia do mês corrente até hoje (dd/mm/aaaa)."""
+    atual = hoje or date.today()
+    inicio = atual.replace(day=1)
+    return inicio.strftime("%d/%m/%Y"), atual.strftime("%d/%m/%Y")
 
 
 _HEADER_ALIASES = {
@@ -205,11 +253,11 @@ def _map_header(name: str) -> str | None:
 
 
 def parse_descontos_xlsx(path: str) -> list[dict[str, Any]]:
-    """Le o XLSX do Cloudfy.
+    """Le o XLSX de ``Relatorio de desconto -> por cupom``.
 
-    Mantem cupons de ``Venda a prazo`` e tambem qualquer cupom cujo desconto
-    seja maior que 10% (percentual lido da coluna propria ou do texto do
-    motivo, ex.: ``DESCONTO BIU (15%)``).
+    Devolve TODAS as linhas do relatorio (quem filtra prazo/percentual e
+    ``filtrar_descontos``). A coluna ``Valor`` desse relatorio e o **desconto
+    em R$**, nao o valor do cupom.
     """
     import openpyxl
 
@@ -220,7 +268,6 @@ def parse_descontos_xlsx(path: str) -> list[dict[str, Any]]:
     header: dict[str, int] = {}
     parsed: list[dict[str, Any]] = []
     lidas = 0
-    descartadas = 0
     formas: dict[str, int] = {}
 
     for raw_row in rows:
@@ -258,11 +305,6 @@ def parse_descontos_xlsx(path: str) -> list[dict[str, Any]]:
             if total_venda > 0 and valor:
                 percentual = round(valor / total_venda * 100, 2)
 
-        prazo = FORMA_VENDA_A_PRAZO in forma_norm
-        if not prazo and percentual <= 10:
-            descartadas += 1
-            continue
-
         parsed.append(asdict(Desconto(
             tipo=_cell_str(get("tipo")),
             motivo=motivo,
@@ -279,18 +321,194 @@ def parse_descontos_xlsx(path: str) -> list[dict[str, Any]]:
     workbook.close()
 
     logger.info(
-        "[descontos] %s linhas, %s cupons, %s descartados (formas=%s)",
+        "[descontos] %s linhas, %s cupons no relatorio de desconto (formas=%s)",
         lidas,
         len(parsed),
-        descartadas,
         formas,
     )
-    if lidas and not parsed:
-        logger.warning(
-            "[descontos] nenhum cupom mantido; confira colunas do relatorio "
-            "e os motivos/formas acima"
-        )
     return parsed
+
+
+def _map_header_vendas(name: str) -> str | None:
+    """Colunas de ``Cupons de vendas -> Analitico`` (Excel do Cloudfy)."""
+    normalizado = normalizar_opcao(name).replace(".", "").strip()
+    if normalizado.startswith("data"):
+        return "data"
+    if normalizado.startswith("cupom"):
+        return "cupom"
+    if normalizado.startswith("preco"):
+        return "preco"
+    if normalizado.startswith("qtde") or normalizado.startswith("quantidade"):
+        return "qtde"
+    if normalizado.startswith("acresc") or ("desc" in normalizado and "/" in normalizado):
+        return "ajuste"
+    if normalizado.startswith("total"):
+        # Ha duas colunas "Total" (cupom e item); a ultima e a do item.
+        return "total"
+    if normalizado.startswith("promocao"):
+        return "promocao"
+    if normalizado.startswith("nome do cliente"):
+        return "cliente"
+    return None
+
+
+def parse_vendas_analitico_xlsx(path: str) -> dict[tuple[str, str], dict[str, Any]]:
+    """Agrega o relatorio ``Cupons de vendas -> Analitico`` por (data, cupom).
+
+    Cada item traz ``Preco``, ``Qtde.``, ``Acresc./desc.`` (negativo = desconto)
+    e ``Total`` do item. Daqui saem o bruto (soma Preco x Qtde), o liquido
+    (soma Total) e o desconto em R$ (soma dos ajustes negativos).
+    """
+    import openpyxl
+
+    workbook = openpyxl.load_workbook(path, data_only=True, read_only=True)
+    worksheet = workbook.worksheets[0]
+    rows = worksheet.iter_rows(values_only=True)
+
+    header: dict[str, int] = {}
+    agregado: dict[tuple[str, str], dict[str, Any]] = {}
+    itens = 0
+
+    for raw_row in rows:
+        cells = [_cell_str(c) for c in raw_row]
+        if not header:
+            candidate: dict[str, int] = {}
+            for indice, cell in enumerate(cells):
+                campo = _map_header_vendas(cell)
+                if campo is not None:
+                    candidate[campo] = indice
+            if "cupom" in candidate and "data" in candidate:
+                header = candidate
+            continue
+
+        if not any(cells):
+            continue
+
+        def get(field_name: str) -> Any:
+            idx = header.get(field_name)
+            if idx is None or idx >= len(raw_row):
+                return ""
+            return raw_row[idx]
+
+        data = _cell_str(get("data"))
+        cupom = _cell_str(get("cupom"))
+        if not data or not cupom:
+            continue
+
+        preco = _cell_float(get("preco"))
+        qtde = _cell_float(get("qtde"))
+        if qtde <= 0:
+            qtde = 1.0
+        ajuste = _cell_float(get("ajuste"))
+        total_item = _cell_float(get("total"))
+        if not total_item:
+            total_item = round(preco * qtde + ajuste, 2)
+
+        chave = (data, cupom)
+        atual = agregado.setdefault(
+            chave,
+            {"bruto": 0.0, "liquido": 0.0, "desconto": 0.0, "acrescimo": 0.0,
+             "promocao": "", "itens": 0},
+        )
+        atual["bruto"] += preco * qtde
+        atual["liquido"] += total_item
+        if ajuste < 0:
+            atual["desconto"] += -ajuste
+        else:
+            atual["acrescimo"] += ajuste
+        atual["itens"] += 1
+        if not atual["promocao"]:
+            atual["promocao"] = _cell_str(get("promocao"))
+        itens += 1
+
+    workbook.close()
+
+    for valores in agregado.values():
+        for campo in ("bruto", "liquido", "desconto", "acrescimo"):
+            valores[campo] = round(valores[campo], 2)
+
+    logger.info(
+        "[descontos] analitico: %s itens, %s cupons agregados",
+        itens,
+        len(agregado),
+    )
+    return agregado
+
+
+def enriquecer_descontos(
+    linhas: list[dict[str, Any]],
+    valores: dict[tuple[str, str], dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Junta desconto (motivo/forma) com valores reais do analitico."""
+    enriquecidos: list[dict[str, Any]] = []
+    sem_valor = 0
+    for linha in linhas:
+        chave = (
+            _norm(linha.get("data")),
+            _norm(linha.get("cupom")),
+        )
+        valores_cupom = valores.get(chave)
+        novo = dict(linha)
+        if not valores_cupom:
+            sem_valor += 1
+            enriquecidos.append(novo)
+            continue
+        bruto = round(_cell_float(valores_cupom.get("bruto")), 2)
+        desconto = round(_cell_float(valores_cupom.get("desconto")), 2)
+        novo["valor_bruto"] = bruto
+        novo["valor_cupom"] = round(_cell_float(valores_cupom.get("liquido")), 2)
+        novo["promocao"] = _cell_str(valores_cupom.get("promocao"))
+        if desconto:
+            novo["valor"] = desconto
+        if bruto > 0:
+            novo["percentual"] = round(desconto / bruto * 100, 2)
+        enriquecidos.append(novo)
+
+    if sem_valor:
+        logger.warning(
+            "[descontos] %s cupons sem linha no analitico (valor/%% ficam vazios)",
+            sem_valor,
+        )
+    return enriquecidos
+
+
+def filtrar_descontos(
+    linhas: list[dict[str, Any]],
+    apenas_prazo: bool = False,
+    limite_percentual: float = 10.0,
+) -> list[dict[str, Any]]:
+    """ON = so ``Venda a prazo``; OFF = prazo + qualquer desconto acima do limite."""
+    limite = limite_percentual if limite_percentual is not None else 10.0
+    mantidos: list[dict[str, Any]] = []
+    for linha in linhas:
+        prazo = FORMA_VENDA_A_PRAZO in normalizar_opcao(linha.get("forma_pagamento"))
+        percentual = _cell_float(linha.get("percentual"))
+        if apenas_prazo:
+            manter = prazo
+        else:
+            manter = prazo or percentual > limite
+        if manter:
+            mantidos.append(linha)
+    return mantidos
+
+
+def montar_descontos(
+    linhas: list[dict[str, Any]],
+    valores: dict[tuple[str, str], dict[str, Any]],
+    apenas_prazo: bool = False,
+    limite_percentual: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Caminho completo: enriquece com o analitico e filtra pelo modo escolhido."""
+    enriquecidos = enriquecer_descontos(linhas, valores)
+    mantidos = filtrar_descontos(enriquecidos, apenas_prazo, limite_percentual)
+    logger.info(
+        "[descontos] %s cupons, %s mantidos (apenas_prazo=%s, limite=%s%%)",
+        len(enriquecidos),
+        len(mantidos),
+        apenas_prazo,
+        limite_percentual,
+    )
+    return mantidos
 
 
 # ─── Chaves / datas / turnos (puro, testável) ─────────────────────
@@ -553,16 +771,58 @@ JS_SHELL_CONCILIADOR = """
         .some(a => a.textContent.trim() === 'Mostrar todos')
 """
 
-JS_MENU_DESCONTO = """
-() => !!document.querySelector('.selectize-control')
-    || Array.from(document.querySelectorAll('a'))
-        .some(a => a.textContent.includes('desconto'))
+JS_MENU_DESCONTO_PRONTO = """
+(nome) => Array.from(document.querySelectorAll('a'))
+    .some((a) => (a.textContent || '').trim() === nome)
 """
 
-JS_OPCAO_SELECTIZE = """
+JS_HOME_OU_LOGIN = """
+(nome) => !!document.querySelector('#inputPassword')
+    || Array.from(document.querySelectorAll('a'))
+        .some((a) => (a.textContent || '').trim() === nome)
+"""
+
+JS_ABRIR_RELATORIO = """
+(nome) => {
+    const links = Array.from(document.querySelectorAll('a'));
+    const alvo = links.find((a) => (a.textContent || '').trim() === nome)
+        || links.find((a) => (a.textContent || '').trim().startsWith(nome));
+    if (!alvo) return false;
+    // Itens de relatorio nao trocam de rota: abrem modal via ClickLink(item).
+    if (window.angular) {
+        try {
+            const scope = window.angular.element(alvo).scope();
+            if (scope && scope.item && scope.ClickLink) {
+                scope.$apply(() => scope.ClickLink(scope.item));
+                return true;
+            }
+        } catch (erro) { /* cai no clique normal */ }
+    }
+    alvo.click();
+    return true;
+}
+"""
+
+JS_MODAL_RELATORIO_VISIVEL = """
+(titulo) => Array.from(document.querySelectorAll('.uk-modal-dialog'))
+    .some((m) => (m.innerText || '').includes(titulo)
+        && !!(m.offsetWidth || m.offsetHeight || m.getClientRects().length))
+"""
+
+JS_OPCOES_VISIVEIS = """
+() => Array.from(document.querySelectorAll('.selectize-dropdown'))
+    .filter((d) => !d.classList.contains('selectize-dropdown-hidden')
+        && !!(d.offsetWidth || d.offsetHeight || d.getClientRects().length))
+    .flatMap((d) => Array.from(d.querySelectorAll('.option')))
+    .filter((o) => !!(o.offsetWidth || o.offsetHeight || o.getClientRects().length))
+    .map((o) => (o.textContent || '').replace(/\\s+/g, ' ').trim())
+"""
+
+JS_CLICAR_OPCAO = """
 (texto) => {
     const alvo = Array.from(document.querySelectorAll('.selectize-dropdown .option'))
-        .find((o) => (o.textContent || '').toLowerCase().includes(texto.toLowerCase()));
+        .filter((o) => !!(o.offsetWidth || o.offsetHeight || o.getClientRects().length))
+        .find((o) => (o.textContent || '').replace(/\\s+/g, ' ').trim() === texto);
     if (!alvo) return false;
     alvo.click();
     return true;
@@ -1920,100 +2180,289 @@ async def conferir_extrato_adm(page, data_iso: str) -> dict[str, Any]:
     return dados
 
 
-async def abrir_relatorio_descontos(page, context, usuario: str, senha: str):
-    inicio = time.perf_counter()
-    await page.goto(HOME_URL, wait_until="domcontentloaded")
-    if _url_login(page.url) or await tem_form_login(page):
-        await login(page, usuario, senha)
+async def _modal_relatorio(page, titulo: str):
+    """Espera o modal ``uk-modal`` do relatorio ficar visivel.
 
-    clicou = await page.evaluate(JS_CLICAR_MENU, RELATORIO_DESCONTO_MENU)
-    if not clicou:
-        try:
-            await page.wait_for_function(JS_MENU_DESCONTO, timeout=TIMEOUT_CURTO_MS)
-        except Exception:
-            pass
-        clicou = await page.evaluate(JS_CLICAR_MENU, RELATORIO_DESCONTO_MENU)
-    if not clicou:
-        logger.warning("[automacao] menu 'Relatorio de desconto' nao encontrado")
-        raise RuntimeError("Menu 'Relatorio de desconto' nao encontrado no Cloudfy.")
-
-    alvo = page
-    if len(context.pages) > 1:
-        alvo = context.pages[-1]
-
+    Usa o ultimo modal da pagina: um modal antigo pode continuar no DOM depois
+    de fechado (sessao persistente), e o ``.first`` pegaria o errado.
+    """
+    modais = page.locator(".uk-modal-dialog", has_text=titulo)
     try:
-        await alvo.wait_for_selector(".selectize-control .selectize-input", timeout=TIMEOUT_PADRAO_MS)
-    except Exception:
-        logger.warning("[automacao] select de tipo de relatorio nao apareceu")
-        raise RuntimeError("Tela do relatorio de descontos nao carregou.")
-
-    await _selecionar_relatorio_por_cupom(alvo)
-    _marcar("descontos.tela", inicio)
-    return alvo
-
-
-async def _selecionar_relatorio_por_cupom(page) -> bool:
-    select = page.locator(".selectize-control .selectize-input").first
-    await select.click()
-    try:
-        await page.evaluate(JS_OPCAO_SELECTIZE, RELATORIO_POR_CUPOM)
-    except Exception:
-        logger.warning("[automacao] falha ao clicar na opcao por cupom via DOM")
-
-    try:
-        await page.wait_for_timeout(300)
-        texto = (await select.evaluate("(el) => el.textContent || ''")).lower()
-    except Exception:
-        texto = ""
-    if "cupom" in texto:
-        return True
-
-    opcao = page.locator(".selectize-dropdown .option", has_text=RELATORIO_POR_CUPOM)
-    try:
-        await opcao.first.wait_for(timeout=TIMEOUT_CURTO_MS)
-        await _clicar_js(opcao.first)
-    except Exception:
-        logger.warning("[automacao] opcao 'Relatorio por cupom' nao encontrada")
-        return False
-
-    try:
-        texto = (await select.evaluate("(el) => el.textContent || ''")).lower()
-    except Exception:
-        texto = ""
-    if "cupom" in texto:
-        return True
-    logger.warning("[automacao] tipo de relatorio continua: %s", texto)
-    return False
-
-
-async def baixar_relatorio_descontos(page, usuario: str, senha: str) -> list[dict[str, Any]]:
-    context = page.context
-    inicio = time.perf_counter()
-    alvo = await abrir_relatorio_descontos(page, context, usuario, senha)
-
-    botao = alvo.locator('a:has-text("Excel"), button:has-text("Excel")')
-    try:
-        await botao.first.wait_for(timeout=TIMEOUT_PADRAO_MS)
+        await page.wait_for_function(
+            JS_MODAL_RELATORIO_VISIVEL,
+            arg=titulo,
+            timeout=TIMEOUT_PADRAO_MS,
+        )
     except Exception as exc:
-        raise RuntimeError("Botao de exportacao Excel nao encontrado.") from exc
+        logger.warning("[automacao] modal '%s' nao abriu", titulo)
+        raise RuntimeError(f"Tela do relatorio '{titulo}' nao abriu no Cloudfy.") from exc
+    return modais.last
+
+
+async def _controle_selectize(modal, skn: str, rotulo: str, padrao: str = "relatorio|motivo|cupom|tipo"):
+    """Selectize pelo ``skn-id``.
+
+    O primeiro ``.selectize-control`` da pagina e o trocador de idioma do
+    header (En/Pt) — por isso o alvo e o ``skn-id`` do campo.
+    """
+    try:
+        await modal.locator(".selectize-control").first.wait_for(
+            state="visible", timeout=TIMEOUT_PADRAO_MS
+        )
+    except Exception as exc:
+        raise RuntimeError(
+            f"Tela do relatorio nao carregou (filtros ausentes: {rotulo})."
+        ) from exc
+
+    direto = modal.locator(f'[skn-id="{skn}"] .selectize-input')
+    if await direto.count():
+        return direto.first
+
+    controles = modal.locator(".selectize-control")
+    for indice in range(await controles.count()):
+        controle = controles.nth(indice)
+        texto = normalizar_opcao(await controle.inner_text())
+        if re.search(padrao, texto):
+            return controle.locator(".selectize-input").first
+    raise RuntimeError(f"Campo '{rotulo}' nao encontrado na tela do Cloudfy.")
+
+
+async def _controle_tipo_relatorio(modal):
+    return await _controle_selectize(modal, SKN_TIPO_RELATORIO, "Tipo de relatorio")
+
+
+async def _texto_selecionado(controle) -> str:
+    try:
+        return _norm(await controle.inner_text())
+    except Exception:
+        return ""
+
+
+async def _garantir_periodo(modal) -> tuple[str, str]:
+    """Datas do relatorio (obrigatorias no Cloudfy). So preenche se vierem vazias."""
+    padrao = periodo_padrao_br()
+    valores: list[str] = []
+    for indice, skn in enumerate((SKN_DATA_INI, SKN_DATA_FIM)):
+        campo = modal.locator(f'[skn-id="{skn}"] input').first
+        try:
+            await campo.wait_for(state="visible", timeout=TIMEOUT_PADRAO_MS)
+        except Exception:
+            logger.warning("[automacao] campo de data '%s' nao apareceu", skn)
+            valores.append("")
+            continue
+        atual = (await campo.input_value()).strip()
+        if not atual:
+            await campo.click()
+            await campo.fill(padrao[indice])
+            await campo.press("Tab")
+            atual = (await campo.input_value()).strip()
+            logger.info("[automacao] data do relatorio vazia; usando %s", atual)
+        valores.append(atual)
+    if not valores[0] or not valores[1]:
+        logger.warning(
+            "[automacao] periodo do relatorio incompleto (%s a %s)", valores[0], valores[1]
+        )
+    return valores[0], valores[1]
+
+
+async def _selecionar_opcao(page, controle, desejada: str, rotulo: str) -> str:
+    """Seleciona a opcao exata e confirma no selectize antes de seguir."""
+    await controle.click()
+
+    opcoes: list[str] = []
+    limite = time.perf_counter() + TIMEOUT_CURTO_MS / 1000
+    while time.perf_counter() < limite:
+        opcoes = await page.evaluate(JS_OPCOES_VISIVEIS)
+        if opcoes:
+            break
+        await page.wait_for_timeout(100)
+
+    indice = escolher_opcao(opcoes, desejada)
+    if indice is None:
+        await page.keyboard.press("Escape")
+        raise RuntimeError(
+            f"{rotulo} '{desejada}' nao apareceu na lista do Cloudfy "
+            f"(opcoes vistas: {opcoes[:8]})."
+        )
+    await page.evaluate(JS_CLICAR_OPCAO, opcoes[indice])
+
+    texto = await _texto_selecionado(controle)
+    limite = time.perf_counter() + TIMEOUT_CURTO_MS / 1000
+    while time.perf_counter() < limite:
+        if chave_opcao(texto) == chave_opcao(desejada):
+            return texto
+        await page.wait_for_timeout(100)
+        texto = await _texto_selecionado(controle)
+
+    raise RuntimeError(
+        f"{rotulo} nao mudou para '{desejada}' (ficou '{texto or 'vazio'}')."
+    )
+
+
+async def _selecionar_relatorio_por_cupom(page, modal) -> str:
+    """Seleciona 'Relatorio por cupom' e confirma no selectize antes de exportar."""
+    controle = await _controle_tipo_relatorio(modal)
+    return await _selecionar_opcao(page, controle, RELATORIO_POR_CUPOM, "Tipo de relatorio")
+
+
+async def _botao_excel(modal):
+    """Primeiro botao Excel de fato visivel (existe duplicata mobile oculta)."""
+    candidatos = modal.locator('a:has-text("Excel"), button:has-text("Excel")')
+    try:
+        await candidatos.first.wait_for(state="attached", timeout=TIMEOUT_PADRAO_MS)
+    except Exception:
+        return None
+    for indice in range(await candidatos.count()):
+        item = candidatos.nth(indice)
+        if await item.is_visible():
+            return item
+    return None
+
+
+async def _exportar_excel(page, modal, rotulo: str) -> str:
+    """Clica no Excel e devolve o caminho do arquivo baixado (chamador remove)."""
+    botao = await _botao_excel(modal)
+    if botao is None:
+        raise RuntimeError(
+            f"Botao de exportacao Excel nao encontrado na tela do {rotulo}."
+        )
 
     tmp = tempfile.NamedTemporaryFile(suffix=".xlsx", delete=False)
-    tmp_path = tmp.name
+    caminho = tmp.name
     tmp.close()
-
     try:
-        async with alvo.expect_download(timeout=90000) as download_info:
-            await botao.first.click()
+        async with page.expect_download(timeout=90000) as download_info:
+            await botao.click()
         download = await download_info.value
-        await download.save_as(tmp_path)
-        descontos = parse_descontos_xlsx(tmp_path)
-        _marcar("descontos.download", inicio)
-        return descontos
-    finally:
+        await download.save_as(caminho)
+    except Exception:
         try:
-            os.remove(tmp_path)
+            os.remove(caminho)
         except OSError:
             pass
+        raise
+    return caminho
+
+
+async def _esperar_shell_home(page, nome_menu: str = RELATORIO_DESCONTO_MENU) -> bool:
+    """Home do Cloudfy e SPA: espera sair do vazio (login ou menu prontos)."""
+    try:
+        await page.wait_for_function(
+            JS_HOME_OU_LOGIN,
+            arg=nome_menu,
+            timeout=TIMEOUT_PADRAO_MS,
+        )
+        return True
+    except Exception:
+        logger.warning("[automacao] home do Cloudfy nao estabilizou (menu/login)")
+        return False
+
+
+async def _fechar_modal_anterior(page) -> None:
+    """Fecha modal que ficou aberto de uma rodada que falhou (sessão persistente)."""
+    abertos = page.locator(".uk-modal.uk-open")
+    try:
+        if not await abertos.count():
+            return
+        logger.info("[automacao] fechando modal aberto de rodada anterior")
+        await page.keyboard.press("Escape")
+        limite = time.perf_counter() + TIMEOUT_SELECT_MS / 1000
+        while time.perf_counter() < limite:
+            if not await abertos.count():
+                return
+            await page.wait_for_timeout(100)
+    except Exception:
+        logger.debug("[automacao] modal anterior nao fechou; seguindo")
+
+
+async def _abrir_relatorio(page, usuario: str, senha: str, nome_menu: str, titulo_modal: str):
+    """Abre um relatorio do Cloudfy pelo menu. Devolve o locator do modal."""
+    await page.goto(HOME_URL, wait_until="domcontentloaded")
+    await _esperar_shell_home(page, nome_menu)
+
+    if _url_login(page.url) or await tem_form_login(page):
+        await login(page, usuario, senha)
+        await _esperar_shell_home(page, nome_menu)
+
+    await _fechar_modal_anterior(page)
+
+    # O menu (Angular) monta alguns segundos depois do domcontentloaded.
+    try:
+        await page.wait_for_function(
+            JS_MENU_DESCONTO_PRONTO,
+            arg=nome_menu,
+            timeout=TIMEOUT_PADRAO_MS,
+        )
+    except Exception:
+        logger.warning("[automacao] menu '%s' demorou a aparecer", nome_menu)
+
+    if not await page.evaluate(JS_ABRIR_RELATORIO, nome_menu):
+        logger.warning("[automacao] menu '%s' nao encontrado", nome_menu)
+        raise RuntimeError(f"Menu '{nome_menu}' nao encontrado no Cloudfy.")
+
+    modal = await _modal_relatorio(page, titulo_modal)
+    ini, fim = await _garantir_periodo(modal)
+    logger.info("[automacao] relatorio '%s' aberto (periodo %s a %s)", nome_menu, ini, fim)
+    return modal
+
+
+async def abrir_relatorio_descontos(page, context, usuario: str, senha: str):
+    """Abre o modal do relatorio de desconto. Devolve o locator do modal."""
+    inicio = time.perf_counter()
+    modal = await _abrir_relatorio(
+        page, usuario, senha, RELATORIO_DESCONTO_MENU, RELATORIO_TELA_TITULO
+    )
+    await _controle_tipo_relatorio(modal)
+    _marcar("descontos.tela", inicio)
+    return modal
+
+
+async def baixar_relatorio_vendas(page, usuario: str, senha: str) -> dict[tuple[str, str], dict[str, Any]]:
+    """Baixa 'Cupons de vendas -> Analitico' e agrega bruto/liquido/desconto."""
+    inicio = time.perf_counter()
+    modal = await _abrir_relatorio(
+        page, usuario, senha, RELATORIO_VENDAS_MENU, RELATORIO_VENDAS_MENU
+    )
+    controle = await _controle_selectize(modal, SKN_TIPO_VENDAS, "Tipo de relatorio")
+    await _selecionar_opcao(page, controle, TIPO_VENDAS_ANALITICO, "Tipo de relatorio")
+
+    caminho = await _exportar_excel(page, modal, "relatorio de cupons de vendas")
+    try:
+        valores = parse_vendas_analitico_xlsx(caminho)
+        _marcar("descontos.valores", inicio)
+        return valores
+    finally:
+        try:
+            os.remove(caminho)
+        except OSError:
+            pass
+
+
+async def baixar_relatorio_descontos(
+    page,
+    usuario: str,
+    senha: str,
+    apenas_prazo: bool = False,
+    limite_percentual: float = 10.0,
+) -> list[dict[str, Any]]:
+    """Baixa os cupons com desconto e devolve ja com valor real e percentual."""
+    inicio = time.perf_counter()
+    modal = await abrir_relatorio_descontos(page, page.context, usuario, senha)
+    await _selecionar_relatorio_por_cupom(page, modal)
+
+    caminho = await _exportar_excel(page, modal, "relatorio de descontos")
+    try:
+        linhas = parse_descontos_xlsx(caminho)
+        _marcar("descontos.download", inicio)
+    finally:
+        try:
+            os.remove(caminho)
+        except OSError:
+            pass
+
+    valores = await baixar_relatorio_vendas(page, usuario, senha)
+    return montar_descontos(linhas, valores, apenas_prazo, limite_percentual)
+
 
 
 # ─── API pública síncrona (delega para a sessão) ──────────────────
@@ -2081,9 +2530,23 @@ def lancar_caixa_cloudfy(
     )
 
 
-def baixar_descontos_cloudfy(login: str, senha: str, debug: bool = False, otimizar: bool = True) -> dict:
-    """Baixa o relatorio de descontos (por cupom) e filtra 'Venda a prazo'."""
-    return _sessao().descontos(login, senha, debug=debug, otimizar=otimizar)
+def baixar_descontos_cloudfy(
+    login: str,
+    senha: str,
+    debug: bool = False,
+    otimizar: bool = True,
+    apenas_prazo: bool = False,
+    limite_percentual: float = 10.0,
+) -> dict:
+    """Baixa cupons com desconto (>limite e/ou venda a prazo) do Cloudfy."""
+    return _sessao().descontos(
+        login,
+        senha,
+        debug=debug,
+        otimizar=otimizar,
+        apenas_prazo=apenas_prazo,
+        limite_percentual=limite_percentual,
+    )
 
 
 def lancar_financeiro_cloudfy(

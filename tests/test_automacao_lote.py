@@ -196,3 +196,30 @@ def test_config_persiste_otimizar():
     assert config_posto.load_settings(db)["otimizar_automacao"] is False
     config_posto.save_settings(db, {"otimizar_automacao": True})
     assert config_posto.load_settings(db)["otimizar_automacao"] is True
+
+
+def test_config_descontos_default():
+    padrao = config_posto.default_settings()
+    assert padrao["descontos_apenas_prazo"] is False
+    assert padrao["descontos_limite_percentual"] == 10.0
+
+
+def test_config_persiste_descontos():
+    db = _FakeDB()
+    config_posto.save_settings(
+        db,
+        {"descontos_apenas_prazo": True, "descontos_limite_percentual": 15},
+    )
+    settings = config_posto.load_settings(db)
+    assert settings["descontos_apenas_prazo"] is True
+    assert settings["descontos_limite_percentual"] == 15.0
+
+
+def test_limite_desconto_invalido_cai_no_padrao():
+    assert config_posto.normalizar_limite_desconto(None) == 10.0
+    assert config_posto.normalizar_limite_desconto("abc") == 10.0
+    assert config_posto.normalizar_limite_desconto(0) == 10.0
+    assert config_posto.normalizar_limite_desconto(-5) == 10.0
+    assert config_posto.normalizar_limite_desconto(150) == 10.0
+    assert config_posto.normalizar_limite_desconto("7,5") == 7.5
+    assert config_posto.normalizar_limite_desconto(100) == 100.0

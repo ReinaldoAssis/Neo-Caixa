@@ -36,6 +36,8 @@
     caixa_ids: string[];
     diferenca: number | null;
     status: "bate" | "nao_bate" | "sem_caixa" | string;
+    extrato_reutilizado?: boolean;
+    extrato_idade_s?: number;
   }
 
   interface ExtratoPendente {
@@ -48,6 +50,8 @@
     caixa_total: number;
     caixa_moedas?: number;
     caixa_qtd: number;
+    extrato_reutilizado?: boolean;
+    extrato_idade_s?: number;
   }
 
   interface Props {
@@ -353,6 +357,13 @@
           </span>
         </div>
 
+        {#if pendente.extrato_reutilizado}
+          <p class="mt-2 rounded-md bg-blue-50 px-3 py-1.5 text-xs text-blue-700">
+            Extrato reaproveitado do pull de {Math.round(pendente.extrato_idade_s ?? 0)}s atras
+            (sem novo acesso ao Cloudfy).
+          </p>
+        {/if}
+
         <div class="mt-3 max-h-80 overflow-auto rounded-md border">
           <table class="w-full text-sm">
             <thead class="sticky top-0 bg-muted/60">
@@ -462,6 +473,12 @@
                   {formatMoney(resultado.caixa_total)} = diferenca
                   {formatDiferenca(resultado.diferenca)}.
                 {/if}
+              </p>
+            {/if}
+            {#if resultado.extrato_reutilizado}
+              <p class="mt-1 text-xs text-blue-700">
+                Extrato reaproveitado do pull de {Math.round(resultado.extrato_idade_s ?? 0)}s
+                atras (sem novo acesso ao Cloudfy).
               </p>
             {/if}
           </div>

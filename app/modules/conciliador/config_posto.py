@@ -196,10 +196,23 @@ DEFAULT_SETTINGS = {
     "cloudfy_debug": False,
     "otimizar_automacao": True,
     "relatorio_csv_dir": "",
+    "descontos_apenas_prazo": False,
+    "descontos_limite_percentual": 10.0,
     "financeiro_categorias": DEFAULT_FINANCEIRO_CATEGORIAS,
     "financeiro_categoria_padrao": DEFAULT_FINANCEIRO_CATEGORIA,
     **DEFAULT_FINANCEIRO,
 }
+
+
+def normalizar_limite_desconto(raw) -> float:
+    """Limite de desconto (%) entre 0.01 e 100; valor invalido cai em 10."""
+    try:
+        valor = float(str(raw).replace(",", "."))
+    except (TypeError, ValueError):
+        return 10.0
+    if not 0 < valor <= 100:
+        return 10.0
+    return round(valor, 2)
 
 
 def default_financeiro_categorias() -> list[dict[str, str]]:
@@ -293,6 +306,12 @@ def load_settings(database) -> dict:
         settings["cloudfy_senha"] = doc.get("cloudfy_senha", "")
         settings["cloudfy_debug"] = doc.get("cloudfy_debug", False)
         settings["otimizar_automacao"] = doc.get("otimizar_automacao", True)
+        settings["descontos_apenas_prazo"] = bool(
+            doc.get("descontos_apenas_prazo", False)
+        )
+        settings["descontos_limite_percentual"] = normalizar_limite_desconto(
+            doc.get("descontos_limite_percentual", 10.0)
+        )
         settings["relatorio_csv_dir"] = doc.get("relatorio_csv_dir", "")
         for chave, padrao in DEFAULT_FINANCEIRO.items():
             settings[chave] = doc.get(chave, padrao)
@@ -335,6 +354,14 @@ def save_settings(database, data: dict) -> dict:
         settings["cloudfy_debug"] = bool(data.get("cloudfy_debug", False))
     if "otimizar_automacao" in data:
         settings["otimizar_automacao"] = bool(data.get("otimizar_automacao", True))
+    if "descontos_apenas_prazo" in data:
+        settings["descontos_apenas_prazo"] = bool(
+            data.get("descontos_apenas_prazo", False)
+        )
+    if "descontos_limite_percentual" in data:
+        settings["descontos_limite_percentual"] = normalizar_limite_desconto(
+            data.get("descontos_limite_percentual", 10.0)
+        )
     if "relatorio_csv_dir" in data:
         settings["relatorio_csv_dir"] = str(data.get("relatorio_csv_dir", "")).strip()
     for chave in DEFAULT_FINANCEIRO:

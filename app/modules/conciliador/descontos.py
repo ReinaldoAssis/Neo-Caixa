@@ -56,8 +56,11 @@ def normalize_desconto(raw: dict[str, Any]) -> dict[str, Any]:
         "caixa": str(raw.get("caixa", "")).strip(),
         "cupom": cupom,
         "qtde_itens": str(raw.get("qtde_itens", "")).strip(),
-        "valor": _to_float(raw.get("valor")),
+        "valor": _to_float(raw.get("valor")),  # desconto em R$
+        "valor_bruto": _to_float(raw.get("valor_bruto")),
+        "valor_cupom": _to_float(raw.get("valor_cupom")),
         "percentual": _to_float(percentual),
+        "promocao": str(raw.get("promocao") or "").strip(),
         "cliente": str(raw.get("cliente") or "").strip(),
         "forma_pagamento": str(raw.get("forma_pagamento", "")).strip(),
         "chave": chave_desconto(data, cupom),
@@ -79,14 +82,16 @@ def upsert_descontos(database, rows: list[dict[str, Any]]) -> dict[str, Any]:
             continue
         atual = existentes.get(doc["chave"])
         if atual is not None:
-            # Backfill do percentual em registros antigos, sem tocar no
+            # Backfill dos campos de valor em registros antigos, sem tocar no
             # restante (conferido/valor) do cupom ja existente.
-            if not atual.get("percentual") and doc.get("percentual"):
-                database.update(
-                    TABLE,
-                    _doc_id(atual),
-                    dict(atual, percentual=doc["percentual"]),
-                )
+            atualizado = dict(atual)
+            mudou = False
+            for campo in ("percentual", "valor_bruto", "valor_cupom", "promocao"):
+                if not atual.get(campo) and doc.get(campo):
+                    atualizado[campo] = doc[campo]
+                    mudou = True
+            if mudou:
+                database.update(TABLE, _doc_id(atual), atualizado)
             ignorados += 1
             continue
         database.insert(TABLE, doc)
