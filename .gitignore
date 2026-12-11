@@ -43,6 +43,7 @@ app/data/
 
 # Logs
 *.log
+build-logs/
 
 # PyInstaller
 *.spec.bak
