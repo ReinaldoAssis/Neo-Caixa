@@ -646,6 +646,31 @@ class AutomacaoSession:
 
         return self._submit(lambda: self._executar(otimizar, op), timeout=600)
 
+    def relatorios(
+        self,
+        login: str,
+        senha: str,
+        data_ini,
+        data_fim,
+        debug: bool = False,
+        otimizar: bool = True,
+    ) -> dict:
+        """Baixa as 5 fontes do Relatório de resultados."""
+        from app.modules.conciliador.relatorio import cloudfy
+
+        async def op():
+            await self._ensure_ready(login, senha, debug)
+            return await self._com_retry(
+                cloudfy.baixar_relatorios,
+                self._page,
+                login,
+                senha,
+                data_ini,
+                data_fim,
+            )
+
+        return self._submit(lambda: self._executar(otimizar, op), timeout=600)
+
     def fechar_navegador(self) -> dict[str, Any]:
         async def op():
             await self._fechar_browser()

@@ -1105,6 +1105,13 @@ async def descontos_delete(desconto_id: str):
     return {"deleted": True}
 
 
+# ─── Relatório de resultados ────────────────────────────────────
+
+from app.modules.conciliador.relatorio.api import router as relatorio_router  # noqa: E402
+
+router.include_router(relatorio_router)
+
+
 # ─── Saldos de caixa ────────────────────────────────────────────
 
 @router.get("/saldos/funcionarios")

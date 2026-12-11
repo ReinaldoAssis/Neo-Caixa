@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { BadgePercent, ClipboardCheck, Construction, Wallet, Wrench } from "lucide-svelte";
+  import { BadgePercent, ClipboardCheck, Construction, FileBarChart, Wallet, Wrench } from "lucide-svelte";
   import ConferenciaAdm from "./ConferenciaAdm.svelte";
   import GerenciadorDescontos from "./GerenciadorDescontos.svelte";
+  import Relatorio from "./Relatorio.svelte";
   import SaldosCaixa from "./SaldosCaixa.svelte";
 
-  type Ferramenta = "descontos" | "saldos" | "conferencia-adm" | null;
+  type Ferramenta = "descontos" | "saldos" | "conferencia-adm" | "relatorio" | null;
 
   let ativa = $state<Ferramenta>(null);
 
@@ -21,6 +22,13 @@
       label: "Gerenciador de Descontos",
       descricao: "Acompanhe os descontos de venda a prazo puxados do Cloudfy.",
       icon: BadgePercent,
+      enabled: true,
+    },
+    {
+      id: "relatorio",
+      label: "Relatório de resultados",
+      descricao: "DRE e demonstrativo do Cloudfy conciliados, com relatório A4 e PDF.",
+      icon: FileBarChart,
       enabled: true,
     },
     {
@@ -53,6 +61,8 @@
   <SaldosCaixa onVoltar={() => (ativa = null)} />
 {:else if ativa === "conferencia-adm"}
   <ConferenciaAdm onVoltar={() => (ativa = null)} />
+{:else if ativa === "relatorio"}
+  <Relatorio onVoltar={() => (ativa = null)} />
 {:else}
   <div class="flex h-full flex-col overflow-auto">
     <div class="border-b px-4 py-3">

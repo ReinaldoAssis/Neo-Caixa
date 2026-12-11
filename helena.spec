@@ -43,6 +43,8 @@ a = Analysis(
     binaries=[],
     datas=[
         ('app/frontend/dist', 'frontend/dist'),
+        ('app/assets/icon.ico', 'assets'),
+        ('app/modules/conciliador/relatorio/assets', 'app/modules/conciliador/relatorio/assets'),
     ] + collect_data_files('certifi'),
     hiddenimports=hiddenimports,
     hookspath=[],
@@ -81,7 +83,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=None,
+    icon=str(Path('app/assets/icon.ico')) if Path('app/assets/icon.ico').exists() else None,
 )
 
 if sys.platform == 'darwin':

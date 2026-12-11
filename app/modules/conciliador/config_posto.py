@@ -198,10 +198,29 @@ DEFAULT_SETTINGS = {
     "relatorio_csv_dir": "",
     "descontos_apenas_prazo": False,
     "descontos_limite_percentual": 10.0,
+    "relatorio_socios": [],
     "financeiro_categorias": DEFAULT_FINANCEIRO_CATEGORIAS,
     "financeiro_categoria_padrao": DEFAULT_FINANCEIRO_CATEGORIA,
     **DEFAULT_FINANCEIRO,
 }
+
+
+def normalizar_socios(raw) -> list[dict[str, str]]:
+    """Lista de sócios: código do cliente (busca) + nome (só display)."""
+    if not isinstance(raw, list):
+        return []
+    socios: list[dict[str, str]] = []
+    vistos: set[str] = set()
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        codigo = str(item.get("codigo", "")).strip()
+        nome = " ".join(str(item.get("nome", "")).split())
+        if not codigo or codigo in vistos:
+            continue
+        vistos.add(codigo)
+        socios.append({"codigo": codigo, "nome": nome or f"Cliente {codigo}"})
+    return socios
 
 
 def normalizar_limite_desconto(raw) -> float:
@@ -312,6 +331,7 @@ def load_settings(database) -> dict:
         settings["descontos_limite_percentual"] = normalizar_limite_desconto(
             doc.get("descontos_limite_percentual", 10.0)
         )
+        settings["relatorio_socios"] = normalizar_socios(doc.get("relatorio_socios"))
         settings["relatorio_csv_dir"] = doc.get("relatorio_csv_dir", "")
         for chave, padrao in DEFAULT_FINANCEIRO.items():
             settings[chave] = doc.get(chave, padrao)
@@ -362,6 +382,8 @@ def save_settings(database, data: dict) -> dict:
         settings["descontos_limite_percentual"] = normalizar_limite_desconto(
             data.get("descontos_limite_percentual", 10.0)
         )
+    if "relatorio_socios" in data:
+        settings["relatorio_socios"] = normalizar_socios(data.get("relatorio_socios"))
     if "relatorio_csv_dir" in data:
         settings["relatorio_csv_dir"] = str(data.get("relatorio_csv_dir", "")).strip()
     for chave in DEFAULT_FINANCEIRO:
