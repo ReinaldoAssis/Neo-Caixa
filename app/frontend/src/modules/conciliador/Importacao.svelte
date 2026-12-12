@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { ArrowLeft, Bot } from "lucide-svelte";
+  import { ArrowLeft, Bot, Check } from "lucide-svelte";
 
   import { onMount } from "svelte";
   import ContagemDinheiro from "./ContagemDinheiro.svelte";
@@ -212,6 +212,25 @@
   let lancamentosAvulsos = $state<any[]>([]);
   let observacoes = $state("");
 
+  // Conferencia de notas (mesmos registros do Gerenciador de Descontos)
+  type NotaDesconto = {
+    _id: string;
+    data: string;
+    cupom: string;
+    tipo?: string;
+    motivo?: string;
+    cliente?: string;
+    valor: number;
+    percentual?: number;
+    conferido: boolean;
+  };
+  let descontosNotas = $state<NotaDesconto[]>([]);
+  let descontosLoading = $state(false);
+  let descontosErro = $state("");
+  let descontosMensagem = $state("");
+  let descontosSincronizando = $state(false);
+  let descontosDataCarregada = "";
+
   let loading = $state(false);
   let errorMessage = $state("");
   let statusCaixa = $state("");
@@ -277,6 +296,8 @@
 
   let showAutomacao = $state(false);
   let showLancamento = $state(false);
+  let mostrarConflitoAutomacao = $state(false);
+  let automacaoModo = $state<"sobrescrever" | "somar">("sobrescrever");
 
   function showToast(msg: string) {
     toastMessage = msg;
@@ -1444,12 +1465,51 @@
     return {};
   }
 
+  function sistemasPreenchidos(): boolean {
+    const listas: Record<string, any>[] = [];
+    if (splitMode) {
+      for (const n of [1, 2]) {
+        const cats = turnoStore[n]?.categorias;
+        if (cats) listas.push(cats);
+      }
+    }
+    listas.push(categorias);
+    for (const cats of listas) {
+      for (const key of restCategories) {
+        if (Math.abs(Number(cats?.[key]?.sistema || 0)) > 0.004) return true;
+      }
+    }
+    return false;
+  }
+
+  function abrirAutomacao() {
+    if (tipo === "restaurante" && sistemasPreenchidos()) {
+      mostrarConflitoAutomacao = true;
+      return;
+    }
+    automacaoModo = "sobrescrever";
+    showAutomacao = true;
+  }
+
+  function escolherModoAutomacao(modo: "sobrescrever" | "somar" | "cancelar") {
+    mostrarConflitoAutomacao = false;
+    if (modo === "cancelar") return;
+    automacaoModo = modo;
+    showAutomacao = true;
+  }
+
   function aplicarResultadoAutomacao(
     cats: Record<string, any>,
     resultado: any,
     mapping: Record<string, string>,
     somar: boolean,
+    limpar = false,
   ) {
+    if (limpar) {
+      for (const key of restCategories) {
+        if (cats[key]) cats[key] = { ...cats[key], sistema: 0 };
+      }
+    }
     const dinheiroVal = parseMoney(resultado.dinheiro || "0");
     const dinheiroAtual = somar ? Number(cats["DINHEIRO"]?.sistema || 0) : 0;
     cats["DINHEIRO"] = {
@@ -1566,7 +1626,14 @@
       // Comportamento antigo: tudo no turno ativo (somando se vier mais de um).
       let primeiro = true;
       for (const item of itens) {
-        aplicarResultadoAutomacao(categorias, item.r, mapping, !primeiro);
+        const limpar = primeiro && automacaoModo === "sobrescrever";
+        aplicarResultadoAutomacao(
+          categorias,
+          item.r,
+          mapping,
+          automacaoModo === "somar" || !primeiro,
+          limpar,
+        );
         primeiro = false;
       }
       categorias = categorias;
@@ -1583,7 +1650,14 @@
     for (const item of itens) {
       const turno = item.turno === 2 ? 2 : item.turno === 1 ? 1 : activeTurno;
       const store = turnoStore[turno] || emptyRestTurno();
-      aplicarResultadoAutomacao(store.categorias, item.r, mapping, Boolean(usados[turno]));
+      const limpar = !usados[turno] && automacaoModo === "sobrescrever";
+      aplicarResultadoAutomacao(
+        store.categorias,
+        item.r,
+        mapping,
+        Boolean(usados[turno]) || automacaoModo === "somar",
+        limpar,
+      );
       turnoStore[turno] = store;
       usados[turno] = true;
     }
@@ -1600,6 +1674,86 @@
     }
     return null;
   }
+
+  async function carregarDescontos(forcar = false) {
+    if (tipo !== "restaurante") return;
+    const br = formatDateBR(data);
+    if (!br) return;
+    if (!forcar && descontosDataCarregada === br) return;
+    descontosLoading = true;
+    descontosErro = "";
+    try {
+      const query =
+        `data_ini=${encodeURIComponent(br)}&data_fim=${encodeURIComponent(br)}`;
+      const res = await fetch(`/api/conciliador/descontos?${query}`);
+      if (!res.ok) {
+        descontosErro = "Erro ao carregar a conferencia de notas.";
+        return;
+      }
+      descontosNotas = await res.json();
+      descontosDataCarregada = br;
+    } catch {
+      descontosErro = "Erro de conexao ao carregar a conferencia.";
+    } finally {
+      descontosLoading = false;
+    }
+  }
+
+  async function toggleDesconto(d: NotaDesconto) {
+    const alvo = !d.conferido;
+    descontosNotas = descontosNotas.map((item) =>
+      item._id === d._id ? { ...item, conferido: alvo } : item,
+    );
+    try {
+      const res = await fetch(
+        `/api/conciliador/descontos/${encodeURIComponent(d._id)}/conferido`,
+        { method: "POST" },
+      );
+      if (!res.ok) throw new Error("falha");
+    } catch {
+      descontosNotas = descontosNotas.map((item) =>
+        item._id === d._id ? { ...item, conferido: !alvo } : item,
+      );
+      descontosErro = "Nao foi possivel salvar a conferencia da nota.";
+    }
+  }
+
+  async function sincronizarDescontos() {
+    if (descontosSincronizando) return;
+    descontosSincronizando = true;
+    descontosErro = "";
+    descontosMensagem = "";
+    try {
+      const res = await fetch("/api/conciliador/descontos/sync", { method: "POST" });
+      const corpo = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        descontosErro = corpo.detail || "Erro ao puxar as notas do Cloudfy.";
+        return;
+      }
+      descontosMensagem =
+        `${corpo.baixados || 0} nota(s) baixada(s) - ` +
+        `${corpo.inseridos || 0} nova(s), ${corpo.ignorados || 0} ja existente(s).`;
+      await carregarDescontos(true);
+    } catch {
+      descontosErro = "Erro de conexao ao puxar as notas.";
+    } finally {
+      descontosSincronizando = false;
+    }
+  }
+
+  let descontosTotal = $derived(
+    descontosNotas.reduce((soma, nota) => soma + Number(nota.valor || 0), 0),
+  );
+  let descontosConferidos = $derived(
+    descontosNotas.filter((nota) => nota.conferido).length,
+  );
+
+  $effect(() => {
+    if (tipo !== "restaurante") return;
+    const br = formatDateBR(data);
+    if (!br || br === descontosDataCarregada) return;
+    void carregarDescontos(true);
+  });
 
   async function handleAutomacaoLancar(caixa: any, caixaIdx: number | null) {
     const mapping = await buscarMapeamento();
@@ -2437,7 +2591,7 @@
           </h3>
           {#if !readonly}
             <button
-              onclick={() => (showAutomacao = true)}
+              onclick={abrirAutomacao}
               class="ml-auto inline-flex h-7 items-center gap-1.5 rounded-md bg-primary px-3 text-xs text-primary-foreground hover:bg-primary/90"
             >
               <Bot class="h-3.5 w-3.5" />
@@ -2697,95 +2851,190 @@
       </div>
     {/if}
 
-    <!-- Lancamentos Avulsos -->
-    <div class="mb-4 rounded-lg border p-4">
-      <h3 class="mb-3 text-sm font-semibold">
-        {tipo === "posto" ? "F" : "D"} - Lancamentos Avulsos
-      </h3>
-      <div class="mb-3 flex flex-wrap items-center gap-2">
-        <Select bind:value={avulsoTipo} disabled={readonly}>
-          <option>RECEITA</option>
-          <option>DESPESA</option>
-        </Select>
-        <Select bind:value={avulsoColuna} disabled={readonly}>
-          <option value="sistema">sistema</option>
-          {#if tipo === "posto"}
+    {#if tipo === "restaurante"}
+      <!-- D - Conferencia de notas (mesmos registros do Gerenciador de Descontos) -->
+      <div class="mb-4 rounded-lg border p-4">
+        <div class="mb-3 flex flex-wrap items-center gap-2">
+          <h3 class="text-sm font-semibold">D - Conferencia de notas</h3>
+          <span class="text-xs text-muted-foreground">
+            {formatDateBR(data)} · {descontosNotas.length} nota(s) ·
+            {descontosConferidos} conferida(s)
+            {#if descontosNotas.length}
+              · desconto {formatMoney(descontosTotal)}
+            {/if}
+          </span>
+          <button
+            onclick={() => carregarDescontos(true)}
+            disabled={descontosLoading}
+            class="ml-auto inline-flex h-7 items-center rounded-md border px-3 text-xs hover:bg-accent disabled:opacity-50"
+          >
+            Atualizar
+          </button>
+          <button
+            onclick={sincronizarDescontos}
+            disabled={descontosSincronizando}
+            class="inline-flex h-7 items-center rounded-md border px-3 text-xs hover:bg-accent disabled:opacity-50"
+          >
+            {descontosSincronizando ? "Puxando..." : "Puxar do Cloudfy"}
+          </button>
+        </div>
+
+        {#if descontosErro}
+          <div class="mb-2 rounded-md bg-red-50 p-2 text-xs text-red-700">{descontosErro}</div>
+        {/if}
+        {#if descontosMensagem}
+          <div class="mb-2 rounded-md bg-green-50 p-2 text-xs text-green-700">{descontosMensagem}</div>
+        {/if}
+
+        {#if descontosLoading}
+          <p class="py-6 text-center text-sm text-muted-foreground">
+            Carregando conferencia de notas...
+          </p>
+        {:else if descontosNotas.length === 0}
+          <p class="py-6 text-center text-sm text-muted-foreground">
+            Nenhuma nota de desconto para {formatDateBR(data)}.
+            Use "Puxar do Cloudfy" para atualizar.
+          </p>
+        {:else}
+          <div class="max-h-80 overflow-auto rounded border">
+            <table class="w-full text-sm">
+              <thead class="sticky top-0 bg-muted/60 text-left">
+                <tr>
+                  <th class="px-3 py-1.5">Data</th>
+                  <th class="px-3 py-1.5">Cupom</th>
+                  <th class="px-3 py-1.5">Motivo</th>
+                  <th class="px-3 py-1.5">Cliente</th>
+                  <th class="px-3 py-1.5 text-right">Desconto</th>
+                  <th class="px-3 py-1.5 text-right">%</th>
+                  <th class="px-3 py-1.5 text-center">Conferida</th>
+                </tr>
+              </thead>
+              <tbody>
+                {#each descontosNotas as nota}
+                  <tr
+                    class="cursor-pointer border-t hover:bg-accent/50"
+                    class:bg-green-50={nota.conferido}
+                    onclick={() => toggleDesconto(nota)}
+                  >
+                    <td class="px-3 py-1.5 whitespace-nowrap">{nota.data}</td>
+                    <td class="px-3 py-1.5">{nota.cupom}</td>
+                    <td class="px-3 py-1.5">{nota.motivo || nota.tipo || "-"}</td>
+                    <td class="px-3 py-1.5">{nota.cliente || "-"}</td>
+                    <td class="px-3 py-1.5 text-right whitespace-nowrap">
+                      {formatMoney(nota.valor)}
+                    </td>
+                    <td class="px-3 py-1.5 text-right whitespace-nowrap">
+                      {nota.percentual
+                        ? `${nota.percentual.toLocaleString("pt-BR", { maximumFractionDigits: 2 })}%`
+                        : "-"}
+                    </td>
+                    <td class="px-3 py-1.5 text-center">
+                      <span
+                        class="inline-flex h-5 w-5 items-center justify-center rounded border"
+                        class:bg-primary={nota.conferido}
+                        class:border-primary={nota.conferido}
+                        class:text-primary-foreground={nota.conferido}
+                      >
+                        {#if nota.conferido}
+                          <Check class="h-3.5 w-3.5" />
+                        {/if}
+                      </span>
+                    </td>
+                  </tr>
+                {/each}
+              </tbody>
+            </table>
+          </div>
+          <p class="mt-2 text-[10px] text-muted-foreground">
+            Marcar aqui grava no mesmo registro do Gerenciador de Descontos.
+          </p>
+        {/if}
+      </div>
+    {:else}
+      <!-- F - Lancamentos Avulsos (posto) -->
+      <div class="mb-4 rounded-lg border p-4">
+        <h3 class="mb-3 text-sm font-semibold">F - Lancamentos Avulsos</h3>
+        <div class="mb-3 flex flex-wrap items-center gap-2">
+          <Select bind:value={avulsoTipo} disabled={readonly}>
+            <option>RECEITA</option>
+            <option>DESPESA</option>
+          </Select>
+          <Select bind:value={avulsoColuna} disabled={readonly}>
+            <option value="sistema">sistema</option>
             <option value="site">site</option>
-          {:else}
-            <option value="real">real</option>
-          {/if}
-        </Select>
-        <input
-          type="text"
-          bind:value={avulsoDesc}
-          disabled={readonly}
-          placeholder="Descricao"
-          class="rounded-md border px-2 py-1 text-sm"
-        />
-        <input
-          type="text"
-          bind:value={avulsoValor}
-          disabled={readonly}
-          placeholder="Valor"
-          class="w-28 rounded-md border px-2 py-1 text-sm"
-        />
-        <Select bind:value={avulsoCat} disabled={readonly}>
-          {#each catOptions as opt}
-            <option>{opt}</option>
-          {/each}
-        </Select>
-        {#if showNovaCat}
+          </Select>
           <input
             type="text"
-            bind:value={avulsoNovaCat}
+            bind:value={avulsoDesc}
             disabled={readonly}
-            placeholder="Nome da nova categoria"
+            placeholder="Descricao"
             class="rounded-md border px-2 py-1 text-sm"
           />
-        {/if}
-        <button
-          onclick={addAvulso}
-          disabled={readonly}
-          class="inline-flex h-8 items-center rounded-md bg-primary px-3 text-sm text-primary-foreground hover:bg-primary/90"
-        >
-          Adicionar
-        </button>
-      </div>
-      {#if lancamentosAvulsos.length > 0}
-        <table class="w-full text-sm border">
-          <thead>
-            <tr class="bg-muted">
-              <th class="px-3 py-1.5 text-left">Tipo</th>
-              <th class="px-3 py-1.5 text-left">Coluna</th>
-              <th class="px-3 py-1.5 text-left">Descricao</th>
-              <th class="px-3 py-1.5 text-right">Valor</th>
-              <th class="px-3 py-1.5 text-left">Categoria</th>
-              <th class="px-3 py-1.5"></th>
-            </tr>
-          </thead>
-          <tbody>
-            {#each lancamentosAvulsos as avulso, idx}
-              <tr class="border-t">
-                <td class="px-3 py-1.5">{avulso.tipo}</td>
-                <td class="px-3 py-1.5">{avulso.coluna}</td>
-                <td class="px-3 py-1.5">{avulso.descricao}</td>
-                <td class="px-3 py-1.5 text-right">{formatMoney(avulso.valor)}</td>
-                <td class="px-3 py-1.5">{getCatLabel(avulso)}</td>
-                <td class="px-3 py-1.5">
-                  <button
-                    disabled={readonly}
-                    onclick={() => removeAvulso(idx)}
-                    class="text-xs text-red-600 hover:underline"
-                  >
-                    Remover
-                  </button>
-                </td>
-              </tr>
+          <input
+            type="text"
+            bind:value={avulsoValor}
+            disabled={readonly}
+            placeholder="Valor"
+            class="w-28 rounded-md border px-2 py-1 text-sm"
+          />
+          <Select bind:value={avulsoCat} disabled={readonly}>
+            {#each catOptions as opt}
+              <option>{opt}</option>
             {/each}
-          </tbody>
-        </table>
-      {/if}
-    </div>
+          </Select>
+          {#if showNovaCat}
+            <input
+              type="text"
+              bind:value={avulsoNovaCat}
+              disabled={readonly}
+              placeholder="Nome da nova categoria"
+              class="rounded-md border px-2 py-1 text-sm"
+            />
+          {/if}
+          <button
+            onclick={addAvulso}
+            disabled={readonly}
+            class="inline-flex h-8 items-center rounded-md bg-primary px-3 text-sm text-primary-foreground hover:bg-primary/90"
+          >
+            Adicionar
+          </button>
+        </div>
+        {#if lancamentosAvulsos.length > 0}
+          <table class="w-full text-sm border">
+            <thead>
+              <tr class="bg-muted">
+                <th class="px-3 py-1.5 text-left">Tipo</th>
+                <th class="px-3 py-1.5 text-left">Coluna</th>
+                <th class="px-3 py-1.5 text-left">Descricao</th>
+                <th class="px-3 py-1.5 text-right">Valor</th>
+                <th class="px-3 py-1.5 text-left">Categoria</th>
+                <th class="px-3 py-1.5"></th>
+              </tr>
+            </thead>
+            <tbody>
+              {#each lancamentosAvulsos as avulso, idx}
+                <tr class="border-t">
+                  <td class="px-3 py-1.5">{avulso.tipo}</td>
+                  <td class="px-3 py-1.5">{avulso.coluna}</td>
+                  <td class="px-3 py-1.5">{avulso.descricao}</td>
+                  <td class="px-3 py-1.5 text-right">{formatMoney(avulso.valor)}</td>
+                  <td class="px-3 py-1.5">{getCatLabel(avulso)}</td>
+                  <td class="px-3 py-1.5">
+                    <button
+                      disabled={readonly}
+                      onclick={() => removeAvulso(idx)}
+                      class="text-xs text-red-600 hover:underline"
+                    >
+                      Remover
+                    </button>
+                  </td>
+                </tr>
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+      </div>
+    {/if}
 
     {#if tipo === "posto"}
       <div class="mb-4 rounded-lg border p-4">
@@ -2980,6 +3229,42 @@
             {financeiroRodando ? "Lancando..." : "Lancar selecionados"}
           </button>
         </div>
+      </div>
+    </div>
+  {/if}
+
+  {#if mostrarConflitoAutomacao}
+    <div class="fixed inset-0 z-[60] flex items-center justify-center bg-black/40" role="dialog">
+      <div class="w-[540px] rounded-lg border bg-background p-5 shadow-xl">
+        <h3 class="text-base font-semibold">Dados do Cloudfy ja preenchidos</h3>
+        <p class="mt-2 text-sm text-muted-foreground">
+          Este caixa ja tem valores de sistema preenchidos. Escolha como aplicar a
+          nova importacao para nao somar duas vezes sem querer.
+        </p>
+        <div class="mt-4 flex flex-col gap-2">
+          <button
+            onclick={() => escolherModoAutomacao("sobrescrever")}
+            class="inline-flex h-10 items-center justify-center rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90"
+          >
+            Sobrescrever valores de sistema
+          </button>
+          <button
+            onclick={() => escolherModoAutomacao("somar")}
+            class="inline-flex h-10 items-center justify-center rounded-md border px-4 text-sm font-medium hover:bg-accent"
+          >
+            Somar aos valores atuais
+          </button>
+          <button
+            onclick={() => escolherModoAutomacao("cancelar")}
+            class="inline-flex h-10 items-center justify-center rounded-md px-4 text-sm text-muted-foreground hover:bg-accent"
+          >
+            Cancelar
+          </button>
+        </div>
+        <p class="mt-3 text-[11px] text-muted-foreground">
+          Sobrescrever zera apenas a coluna "Sistema"; valores reais, contagens e
+          despesas continuam como estao.
+        </p>
       </div>
     </div>
   {/if}

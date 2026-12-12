@@ -245,3 +245,80 @@ def test_periodo_padrao_do_relatorio():
     assert aut.periodo_padrao_br(date(2026, 12, 10)) == ("01/12/2026", "10/12/2026")
     assert aut.periodo_padrao_br(date(2026, 1, 1)) == ("01/01/2026", "01/01/2026")
     assert aut.periodo_padrao_br(date(2026, 2, 28)) == ("01/02/2026", "28/02/2026")
+
+
+# ─── Conferencia de notas dentro do caixa (mesma base do gerenciador) ───
+
+def _db_com_notas(tmp_path):
+    from app.drivers.tinydb_driver import TinyDBDriver
+    from app.modules.conciliador.descontos import upsert_descontos
+
+    db = TinyDBDriver(str(tmp_path / "descontos.json"))
+    upsert_descontos(db, [
+        {"data": "12/12/2026", "cupom": "10", "motivo": "DESCONTO A", "valor": "5,00"},
+        {"data": "12/12/2026", "cupom": "11", "motivo": "VENDA A PRAZO", "valor": "7,50"},
+        {"data": "13/12/2026", "cupom": "12", "motivo": "DESCONTO B", "valor": "9,00"},
+    ])
+    return db
+
+
+def test_conferencia_do_caixa_filtra_pelo_dia(tmp_path):
+    from app.modules.conciliador.descontos import list_descontos
+
+    db = _db_com_notas(tmp_path)
+    do_dia = list_descontos(db, "12/12/2026", "12/12/2026")
+    assert [nota["cupom"] for nota in do_dia] == ["11", "10"]
+    assert all(nota["data"] == "12/12/2026" for nota in do_dia)
+
+
+def test_nota_conferida_no_caixa_aparece_conferida_no_gerenciador(tmp_path):
+    from app.modules.conciliador.descontos import list_descontos, toggle_conferido
+
+    db = _db_com_notas(tmp_path)
+    nota = list_descontos(db, "12/12/2026", "12/12/2026")[0]
+    assert nota["conferido"] is False
+
+    atualizada = toggle_conferido(db, nota["_id"])
+    assert atualizada is not None and atualizada["conferido"] is True
+
+    # A mesma consulta que o Gerenciador de Descontos usa enxerga a marcacao.
+    no_gerenciador = list_descontos(db, "12/12/2026", "12/12/2026")
+    alvo = next(item for item in no_gerenciador if item["_id"] == nota["_id"])
+    assert alvo["conferido"] is True
+
+    # Desmarcar tambem propaga.
+    toggle_conferido(db, nota["_id"])
+    no_gerenciador = list_descontos(db, "12/12/2026", "12/12/2026")
+    alvo = next(item for item in no_gerenciador if item["_id"] == nota["_id"])
+    assert alvo["conferido"] is False
+
+
+def test_endpoints_do_caixa_e_do_gerenciador_compartilham_conferido(tmp_path, monkeypatch):
+    """A rota usada dentro do caixa e a do gerenciador batem no mesmo registro."""
+    import asyncio
+
+    from app.core import app_context
+    from app.drivers.tinydb_driver import TinyDBDriver
+    import app.modules.conciliador as conc
+
+    db = TinyDBDriver(str(tmp_path / "api.json"))
+    from app.modules.conciliador.descontos import upsert_descontos
+
+    upsert_descontos(db, [
+        {"data": "12/12/2026", "cupom": "77", "motivo": "DESCONTO CAIXA", "valor": "3,00"},
+    ])
+    monkeypatch.setattr(app_context, "database", db)
+
+    do_dia = asyncio.run(conc.descontos_listar("12/12/2026", "12/12/2026", None, None, None))
+    assert [nota["cupom"] for nota in do_dia] == ["77"]
+    assert do_dia[0]["conferido"] is False
+
+    # POST chamado pela secao D do caixa.
+    atualizada = asyncio.run(conc.descontos_toggle(do_dia[0]["_id"]))
+    assert atualizada["conferido"] is True
+
+    # GET chamado pelo Gerenciador de Descontos.
+    no_gerenciador = asyncio.run(
+        conc.descontos_listar("12/12/2026", "12/12/2026", None, None, None)
+    )
+    assert no_gerenciador[0]["conferido"] is True

@@ -236,4 +236,21 @@ $buildClock.Stop()
 Write-Host ""
 Write-Host ("Done in " + [int]$buildClock.Elapsed.TotalSeconds + "s.") -ForegroundColor Green
 Write-Host "  Executable: dist\NeoCaixa.exe"
+
+# Confere o icone realmente embutido no exe (o Explorer pode manter cache antigo).
+$exePath = Join-Path $Root "dist\NeoCaixa.exe"
+if (Test-Path $exePath) {
+    try {
+        Add-Type -AssemblyName System.Drawing
+        $ico = [System.Drawing.Icon]::ExtractAssociatedIcon($exePath)
+        if ($ico) {
+            Write-Host ("  Icone embutido: OK (" + $ico.Width + "x" + $ico.Height + ")") -ForegroundColor DarkGray
+        } else {
+            Write-Host "  [AVISO] Icone nao encontrado no exe." -ForegroundColor Yellow
+        }
+    } catch {
+        Write-Host "  [AVISO] Nao foi possivel verificar o icone do exe." -ForegroundColor Yellow
+    }
+}
+Write-Host "  Se o Explorer mostrar o icone padrao, rode: ie4uinit.exe -show" -ForegroundColor DarkGray
 Write-Host ("  Logs: " + $LogDir) -ForegroundColor DarkGray
