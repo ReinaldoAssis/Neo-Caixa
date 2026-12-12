@@ -223,3 +223,41 @@ def test_limite_desconto_invalido_cai_no_padrao():
     assert config_posto.normalizar_limite_desconto(150) == 10.0
     assert config_posto.normalizar_limite_desconto("7,5") == 7.5
     assert config_posto.normalizar_limite_desconto(100) == 100.0
+
+
+# ─── Integridade do modulo ───────────────────────────────────────
+#
+# O commit 3db3325 reintroduziu uma segunda `_selecionar_opcao` no modulo. Como
+# Python deixa a ultima definicao vencer, a versao antiga (relatorios) sombreou
+# a do gerenciador financeiro e todo lancamento passou a falhar com
+# "missing 1 required positional argument: 'rotulo'". Estes testes travam a
+# regressao.
+
+def test_automacao_nao_tem_definicoes_duplicadas():
+    import ast
+    from pathlib import Path
+
+    origem = Path(aut.__file__).read_text(encoding="utf-8")
+    arvore = ast.parse(origem)
+    nomes = [
+        no.name
+        for no in arvore.body
+        if isinstance(no, (ast.FunctionDef, ast.AsyncFunctionDef))
+    ]
+    duplicados = sorted({nome for nome in nomes if nomes.count(nome) > 1})
+    assert duplicados == []
+
+
+def test_selecionar_opcao_do_financeiro_nao_foi_sombreada():
+    import inspect
+
+    parametros = list(inspect.signature(aut._selecionar_opcao).parameters)
+    assert parametros[:3] == ["modal", "skn_id", "texto"]
+    assert "rotulo" not in parametros
+
+
+def test_selecionar_opcao_de_relatorio_tem_rotulo():
+    import inspect
+
+    parametros = list(inspect.signature(aut._selecionar_opcao_relatorio).parameters)
+    assert parametros[:4] == ["page", "controle", "desejada", "rotulo"]

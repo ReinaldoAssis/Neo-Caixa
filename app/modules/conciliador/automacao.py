@@ -1988,6 +1988,13 @@ async def executar_lancamentos_financeiros(
                     item.get("chave"),
                     exc,
                 )
+                # Melhor esforco: fecha modal pela metade para o proximo item
+                # nao herdar um estado quebrado (botao "Novo" coberto etc.).
+                try:
+                    await page.keyboard.press("Escape")
+                    await page.wait_for_timeout(300)
+                except Exception:
+                    pass
                 resultados.append({
                     "chave": item.get("chave"),
                     "ok": False,
@@ -2265,8 +2272,12 @@ async def _garantir_periodo(modal) -> tuple[str, str]:
     return valores[0], valores[1]
 
 
-async def _selecionar_opcao(page, controle, desejada: str, rotulo: str) -> str:
-    """Seleciona a opcao exata e confirma no selectize antes de seguir."""
+async def _selecionar_opcao_relatorio(page, controle, desejada: str, rotulo: str) -> str:
+    """Seleciona a opcao exata e confirma no selectize antes de seguir.
+
+    Usada nos relatorios (cupons/vendas). Nome distinto de ``_selecionar_opcao``
+    (modal do financeiro) para nao sombrear a funcao no modulo.
+    """
     await controle.click()
 
     opcoes: list[str] = []
@@ -2302,7 +2313,9 @@ async def _selecionar_opcao(page, controle, desejada: str, rotulo: str) -> str:
 async def _selecionar_relatorio_por_cupom(page, modal) -> str:
     """Seleciona 'Relatorio por cupom' e confirma no selectize antes de exportar."""
     controle = await _controle_tipo_relatorio(modal)
-    return await _selecionar_opcao(page, controle, RELATORIO_POR_CUPOM, "Tipo de relatorio")
+    return await _selecionar_opcao_relatorio(
+        page, controle, RELATORIO_POR_CUPOM, "Tipo de relatorio"
+    )
 
 
 async def _botao_excel(modal):
@@ -2424,7 +2437,9 @@ async def baixar_relatorio_vendas(page, usuario: str, senha: str) -> dict[tuple[
         page, usuario, senha, RELATORIO_VENDAS_MENU, RELATORIO_VENDAS_MENU
     )
     controle = await _controle_selectize(modal, SKN_TIPO_VENDAS, "Tipo de relatorio")
-    await _selecionar_opcao(page, controle, TIPO_VENDAS_ANALITICO, "Tipo de relatorio")
+    await _selecionar_opcao_relatorio(
+        page, controle, TIPO_VENDAS_ANALITICO, "Tipo de relatorio"
+    )
 
     caminho = await _exportar_excel(page, modal, "relatorio de cupons de vendas")
     try:

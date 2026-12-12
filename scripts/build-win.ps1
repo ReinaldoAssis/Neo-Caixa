@@ -74,6 +74,22 @@ function Show-Step {
     Write-Host ("[" + $Index + "/" + $Total + "] " + $Label) -ForegroundColor Cyan
 }
 
+# Removes a folder; a locked file (app running, dev server) gets a clear hint
+# instead of a raw PowerShell stack trace.
+function Remove-BuildPath {
+    param([string]$Path, [string]$Hint)
+    if (-not (Test-Path $Path)) { return }
+    try {
+        Remove-Item -Recurse -Force $Path -ErrorAction Stop
+    } catch {
+        if ($Interactive) { [Console]::WriteLine() }
+        Write-Host ("[ERRO] Nao consegui remover " + $Path) -ForegroundColor Red
+        Write-Host ("  " + $_.Exception.Message) -ForegroundColor DarkGray
+        Write-Host ("  " + $Hint) -ForegroundColor Yellow
+        exit 1
+    }
+}
+
 # Runs an external command showing a live bar. Output goes to build-logs\ so the
 # bar stays readable; on failure the log tail is printed.
 function Invoke-BuildStep {
@@ -188,7 +204,8 @@ Invoke-BuildStep -Label "Installing Python deps" -FilePath $Py `
 Show-Step -Index 4 -Total 7 -Label "Installing frontend deps (npm install)"
 if (Test-Path (Join-Path $FrontDir "node_modules")) {
     Write-BuildBar -Percent 39 -Label "Removendo node_modules antigo"
-    Remove-Item -Recurse -Force (Join-Path $FrontDir "node_modules")
+    Remove-BuildPath -Path (Join-Path $FrontDir "node_modules") `
+        -Hint "Feche o 'npm run dev'/servidor de desenvolvimento e rode o build de novo."
 }
 Invoke-BuildStep -Label "npm install" -FilePath "cmd.exe" `
     -Arguments "/d /c npm install --no-audit --no-fund" -WorkDir $FrontDir `
@@ -203,8 +220,10 @@ Invoke-BuildStep -Label "npm run build" -FilePath "cmd.exe" `
 # --- [6/7] Clean ------------------------------------------------
 Show-Step -Index 6 -Total 7 -Label "Cleaning old build artifacts"
 Write-BuildBar -Percent 73 -Label "Limpando build/ e dist/"
-if (Test-Path (Join-Path $Root "build")) { Remove-Item -Recurse -Force (Join-Path $Root "build") }
-if (Test-Path (Join-Path $Root "dist")) { Remove-Item -Recurse -Force (Join-Path $Root "dist") }
+Remove-BuildPath -Path (Join-Path $Root "build") `
+    -Hint "Feche o NeoCaixa.exe (app em execucao) e rode o build de novo."
+Remove-BuildPath -Path (Join-Path $Root "dist") `
+    -Hint "Feche o NeoCaixa.exe (app em execucao) e rode o build de novo."
 Complete-BuildBar -Percent 75 -Label "Artefatos antigos removidos"
 
 # --- [7/7] PyInstaller ------------------------------------------
