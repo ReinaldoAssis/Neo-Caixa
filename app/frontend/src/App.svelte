@@ -3,6 +3,9 @@
   import { initRouter, navigate, currentRoute } from "./lib/router.svelte.ts";
   import Counter from "./modules/counter/Counter.svelte";
   import Conciliador from "./modules/conciliador/Conciliador.svelte";
+  import TarefaFooter from "./lib/TarefaFooter.svelte";
+  import TarefaToast from "./lib/TarefaToast.svelte";
+  import { iniciarMonitorTarefas } from "./lib/tarefas.svelte";
 
   let modules: Record<string, any> = $state({});
   let defaultModule = $state<string | null>(null);
@@ -26,6 +29,7 @@
   onMount(() => {
     initRouter();
     loadModules();
+    iniciarMonitorTarefas();
   });
 
   $effect(() => {
@@ -51,7 +55,8 @@
   }
 </script>
 
-<div class="flex h-screen overflow-hidden bg-background">
+<div class="flex h-screen flex-col overflow-hidden bg-background">
+  <div class="flex min-h-0 flex-1 overflow-hidden">
   <aside
     class="flex w-56 flex-col border-r bg-muted/30"
     class:hidden={!sidebarOpen}
@@ -144,4 +149,7 @@
       {/if}
     </main>
   </div>
+  </div>
+  <TarefaFooter />
+  <TarefaToast />
 </div>

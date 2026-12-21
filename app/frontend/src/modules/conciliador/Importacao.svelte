@@ -6,6 +6,7 @@
   import Select from "./Select.svelte";
   import AutomacaoModal from "./AutomacaoModal.svelte";
   import { turno1Fechamento, turnoCaixa } from "./automacaoCache.svelte";
+  import { iniciarTarefaFinanceira } from "../../lib/tarefas.svelte";
 
   interface Props {
     tipo: "posto" | "restaurante";
@@ -134,6 +135,8 @@
   let splitMode = $state(false);
   let splitTime = $state("");
   let activeTurno = $state(1);
+  // Ultima aba de contagem aberta em cada turno (memoria so da edicao atual).
+  let abaContagemPorTurno = $state<Record<number, string>>({});
   type NotaDespesa = {
     id: string;
     descricao: string;
@@ -433,6 +436,7 @@
         if (doc.split_mode && doc.turnos) {
           splitMode = true;
           splitTime = doc.split_time || "";
+          abaContagemPorTurno = {};
           turnoStore[1] = normalizeTurno(doc.turnos["1"], 1);
           turnoStore[2] = normalizeTurno(doc.turnos["2"], 2);
           activeTurno = 1;
@@ -440,6 +444,8 @@
           initRestSistemaVars();
           turno = "Todos";
         } else {
+          splitMode = false;
+          abaContagemPorTurno = {};
           turno = doc.turno === 1 ? "T1" : doc.turno === 2 ? "T2" : "Todos";
           initRestSistemaVars();
           initRestRealLabels();
@@ -953,36 +959,14 @@
     financeiroMensagem = "";
     financeiroPrecisaFechar = false;
     try {
-      const res = await fetch("/api/conciliador/financeiro/lancar", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ caixa_id: savedId, chaves, forcar }),
-      });
-      const resultado = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        const detalhe = String(resultado.detail || "Erro ao lancar no financeiro.");
-        financeiroErro = detalhe;
-        financeiroPrecisaFechar =
-          res.status === 409 && detalhe.toLowerCase().includes("feche o navegador");
-        return;
-      }
-
-      const resultados = resultado.resultados || [];
-      const falhas = resultados.filter((r: any) => !r.ok);
-      const oks = resultados.length - falhas.length;
-      financeiroMensagem =
-        `${oks} lancamento(s) concluido(s).` +
-        (falhas.length ? ` ${falhas.length} falha(s).` : "");
-      if (falhas.length) {
-        financeiroErro = falhas
-          .map((r: any) => r.erro)
-          .filter(Boolean)
-          .join(" | ");
-      }
-      showToast(financeiroMensagem);
-      await recarregarPendentesFinanceiro(false);
+      await iniciarTarefaFinanceira(savedId, chaves, forcar);
+      // A partir daqui a tarefa vive no backend; o footer global e o toast
+      // acompanham a conclusão em qualquer tela.
+      showFinanceiro = false;
     } catch (e: any) {
-      financeiroErro = e?.message || "Erro de conexao.";
+      const detalhe = String(e?.message || "Erro ao iniciar o lancamento.");
+      financeiroErro = detalhe;
+      financeiroPrecisaFechar = detalhe.toLowerCase().includes("feche o navegador");
     } finally {
       financeiroRodando = false;
     }
@@ -1063,6 +1047,7 @@
       };
       turnoStore[2] = emptyRestTurno();
       activeTurno = 1;
+      abaContagemPorTurno = {};
       splitMode = true;
     }
 
@@ -1124,6 +1109,7 @@
     loadTurno(1);
     splitMode = false;
     activeTurno = 1;
+    abaContagemPorTurno = {};
   }
 
   function applySplitReais(result: any) {
@@ -2695,14 +2681,21 @@
       <h3 class="mb-3 text-sm font-semibold">
         {tipo === "posto" ? "Contagem de Dinheiro" : `Contagem de Dinheiro (alimenta DINHEIRO real)${splitMode ? ` — Turno ${activeTurno}` : ""}`}
       </h3>
-      <ContagemDinheiro
-        {readonly}
-        bind:contagens={contagensDinheiro}
-        onChange={handleContagemChange}
-        tabBehavior={contagemTabBehavior}
-        serialMode={serial200Mode}
-        mostrarNomes={tipo !== "posto"}
-      />
+      {#key splitMode ? activeTurno : 0}
+        <ContagemDinheiro
+          {readonly}
+          bind:contagens={contagensDinheiro}
+          onChange={handleContagemChange}
+          tabBehavior={contagemTabBehavior}
+          serialMode={serial200Mode}
+          mostrarNomes={tipo !== "posto"}
+          abaAtivaId={splitMode ? abaContagemPorTurno[activeTurno] : undefined}
+          onAbaChange={(id) => {
+            if (!splitMode) return;
+            abaContagemPorTurno = { ...abaContagemPorTurno, [activeTurno]: id };
+          }}
+        />
+      {/key}
     </div>
 
     {#if tipo === "restaurante"}
@@ -3226,7 +3219,7 @@
               )}
             class="ml-auto inline-flex h-9 items-center rounded-md bg-primary px-4 text-sm text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
-            {financeiroRodando ? "Lancando..." : "Lancar selecionados"}
+            {financeiroRodando ? "Iniciando..." : "Lancar selecionados"}
           </button>
         </div>
       </div>

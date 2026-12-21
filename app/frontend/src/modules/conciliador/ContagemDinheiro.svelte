@@ -8,13 +8,35 @@
     tabBehavior?: "icone" | "icone_fixo";
     serialMode?: "obrigatorio_todas" | "opcional_geral" | "opcional_todas";
     mostrarNomes?: boolean;
+    abaAtivaId?: string;
+    onAbaChange?: (id: string) => void;
   }
 
-  let { readonly = false, contagens = $bindable([] as any[]), onChange, tabBehavior = "icone", serialMode = "obrigatorio_todas", mostrarNomes = true }: Props = $props();
+  let { readonly = false, contagens = $bindable([] as any[]), onChange, tabBehavior = "icone", serialMode = "obrigatorio_todas", mostrarNomes = true, abaAtivaId = undefined, onAbaChange = undefined }: Props = $props();
 
   const denominations = [200, 100, 50, 20, 10, 5, 2];
-  let activeTab = $state(0);
   let container: HTMLDivElement;
+
+  function chaveAba(contagem: any, idx: number): string {
+    return String(contagem?.id || `${contagem?.label || "aba"}:${idx}`);
+  }
+
+  let activeTab = $state(0);
+
+  // Em modo dividido o pai guarda a aba de cada turno. Se a aba lembrada
+  // sumir (exclusao/renomeacao de estrutura), cai para a primeira.
+  $effect(() => {
+    if (!abaAtivaId) return;
+    const idx = contagens.findIndex(
+      (c: any, i: number) => chaveAba(c, i) === abaAtivaId,
+    );
+    if (idx >= 0) {
+      activeTab = idx;
+    } else if (contagens.length > 0) {
+      activeTab = 0;
+      onAbaChange?.(chaveAba(contagens[0], 0));
+    }
+  });
 
   function handleArrowNav(e: KeyboardEvent): boolean {
     if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return false;
@@ -83,9 +105,9 @@
     return String(max + 1);
   }
 
-  function formatMoney(value: number): string {
+  function formatMoney(value: number | string): string {
     if (!value && value !== 0) return "-";
-    const formatted = value.toFixed(2).replace(".", ",");
+    const formatted = parseDecimal(value).toFixed(2).replace(".", ",");
     return `R$ ${formatted.replace(/\B(?=(\d{3})+(?!\d))/g, ".")}`;
   }
 
@@ -192,6 +214,8 @@
 
   function selectTab(idx: number) {
     activeTab = idx;
+    const contagem = contagens[idx];
+    if (contagem) onAbaChange?.(chaveAba(contagem, idx));
     atualizarGeralSeAutomatica();
   }
 
@@ -230,13 +254,19 @@
     };
     contagens = [...contagens, c];
     activeTab = contagens.length - 1;
+    onAbaChange?.(chaveAba(c, activeTab));
     refreshGeral();
   }
 
   function removeContagem(idx: number) {
     if (idx === 0) return;
+    const eraAtiva = idx === activeTab;
     contagens = contagens.filter((_: any, i: number) => i !== idx);
+    if (idx < activeTab) activeTab -= 1;
     if (activeTab >= contagens.length) activeTab = contagens.length - 1;
+    if (eraAtiva && contagens[activeTab]) {
+      onAbaChange?.(chaveAba(contagens[activeTab], activeTab));
+    }
     refreshGeral();
     if (onChange) onChange();
   }

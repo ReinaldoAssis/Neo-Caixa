@@ -68,6 +68,7 @@ from app.modules.conciliador.conferencia_adm import (
 )
 from app.modules.conciliador import conferencia_cache
 from app.modules.conciliador.financeiro import (
+    STATUS_LANCADO,
     normalizar_despesas,
     pendentes_caixa,
     selecionar_por_chaves,
@@ -85,6 +86,7 @@ from app.modules.conciliador.descontos import (
     upsert_descontos,
     delete_desconto,
 )
+from app.modules.conciliador.tarefas import TarefaOcupada, gerenciador
 from app.modules.conciliador.saldos import (
     criar_funcionario,
     remover_funcionario,
@@ -832,6 +834,179 @@ async def financeiro_pendentes(caixa_id: str):
         return pendentes_caixa(app_context.database, caixa_id, settings)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+
+
+def _descricao_tarefa_caixa(doc: dict) -> str:
+    data_iso = str(doc.get("data") or "").strip()
+    if data_iso:
+        partes_data = data_iso.split("-")
+        data_txt = (
+            f"{partes_data[2]}/{partes_data[1]}/{partes_data[0]}"
+            if len(partes_data) == 3
+            else data_iso
+        )
+        descricao = f"Caixa {data_txt}"
+    else:
+        descricao = "Caixa sem data"
+    turno = doc.get("turno")
+    if not doc.get("split_mode") and turno in (1, 2):
+        descricao += f" · Turno {turno}"
+    return descricao
+
+
+def _executar_lancamento_financeiro_tarefa(
+    login: str,
+    senha: str,
+    itens: list[dict],
+    config: dict,
+    debug: bool,
+    otimizar: bool,
+) -> dict:
+    try:
+        result = lancar_financeiro_cloudfy(
+            login,
+            senha,
+            itens,
+            config,
+            debug,
+            otimizar,
+        )
+    except (AutomacaoOcupada, AutomacaoIndisponivel) as exc:
+        return {"erro": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - vira erro de tarefa, nao 500
+        logger.exception("[tarefa-financeiro] falha na automacao")
+        return {"erro": str(exc) or "Falha ao lancar no financeiro."}
+
+    if result.get("erro"):
+        return {"erro": str(result["erro"])}
+
+    resultados = result.get("resultados") or []
+    por_chave = {str(r.get("chave")): r for r in resultados}
+    registros: list[dict] = []
+    erros: list[str] = []
+    for item in itens:
+        res = por_chave.get(
+            str(item["chave"]),
+            {"ok": False, "erro": "Lancamento nao executado."},
+        )
+        ok = bool(res.get("ok"))
+        erro = str(res.get("erro") or "")
+        try:
+            registros.append(
+                registrar_resultado(
+                    app_context.database,
+                    item,
+                    ok,
+                    erro,
+                )
+            )
+        except Exception as exc:  # noqa: BLE001 - preserva o restante do lote
+            logger.exception("[tarefa-financeiro] falha ao registrar resultado")
+            erros.append(
+                f"Falha ao registrar '{item.get('descricao', '')}': {exc}"
+            )
+        if not ok:
+            erros.append(erro or "Lancamento nao executado.")
+
+    sucessos = sum(
+        1 for registro in registros if registro.get("status") == STATUS_LANCADO
+    )
+    vistos: set[str] = set()
+    detalhes: list[str] = []
+    for erro in erros:
+        if erro and erro not in vistos:
+            vistos.add(erro)
+            detalhes.append(erro)
+    return {
+        "sucessos": sucessos,
+        "falhas": max(0, len(itens) - sucessos),
+        "detalhe": " | ".join(detalhes)[:1000],
+    }
+
+
+@router.post("/financeiro/lancar-tarefa", status_code=202)
+async def financeiro_lancar_tarefa(data: dict):
+    if gerenciador.status().get("ativa"):
+        raise HTTPException(
+            status_code=409,
+            detail="Ja existe uma tarefa em andamento. Aguarde ela terminar.",
+        )
+
+    caixa_id = data.get("caixa_id")
+    chaves = data.get("chaves")
+    if not caixa_id:
+        raise HTTPException(status_code=400, detail="Informe 'caixa_id'.")
+    if not isinstance(chaves, list) or not chaves:
+        raise HTTPException(
+            status_code=400,
+            detail="Informe 'chaves' com pelo menos 1 item.",
+        )
+
+    login, senha, debug, otimizar = _cloudfy_config()
+    if not login or not senha:
+        raise HTTPException(
+            status_code=400,
+            detail="Credenciais Cloudfy nao configuradas. Acesse Configuracoes.",
+        )
+
+    settings = load_settings(app_context.database)
+    doc = app_context.database.get(TABLE, str(caixa_id))
+    if not doc:
+        raise HTTPException(status_code=404, detail="Conciliacao nao encontrada.")
+    try:
+        itens = selecionar_por_chaves(
+            app_context.database,
+            str(caixa_id),
+            chaves,
+            bool(data.get("forcar")),
+            settings,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    sessao_status = automacao_sessao.SESSAO.status()
+    if sessao_status.get("ocupado"):
+        raise HTTPException(
+            status_code=409,
+            detail="Automacao ja esta rodando. Aguarde a rodada atual.",
+        )
+    if (
+        sessao_status.get("browser_aberto")
+        and sessao_status.get("headed")
+        and not debug
+    ):
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                "Feche o navegador da automacao (botao 'Fechar navegador') "
+                "antes de lancar no financeiro."
+            ),
+        )
+
+    config = config_financeiro(settings)
+    try:
+        return gerenciador.iniciar(
+            tipo="lancamento_financeiro",
+            titulo="Lançando notas do caixa",
+            descricao=_descricao_tarefa_caixa(doc),
+            caixa_id=str(caixa_id),
+            total=len(itens),
+            executar=lambda: _executar_lancamento_financeiro_tarefa(
+                login,
+                senha,
+                itens,
+                config,
+                debug,
+                otimizar,
+            ),
+        )
+    except TarefaOcupada as exc:
+        raise HTTPException(status_code=409, detail=str(exc))
+
+
+@router.get("/tarefas")
+async def tarefas_status():
+    return gerenciador.status()
 
 
 @router.post("/financeiro/lancar")

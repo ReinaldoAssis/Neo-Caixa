@@ -39,7 +39,7 @@
   }
 
   const total = $derived(
-    contagens.filter((c: any) => c.label === "Geral").reduce((s: number, c: any) => s + (c.total || 0), 0)
+    contagens.filter((c: any) => c.label === "Geral").reduce((s: number, c: any) => s + Number(c.total || 0), 0)
   );
 
   async function loadSettings() {
